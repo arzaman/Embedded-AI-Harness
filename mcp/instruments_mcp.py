@@ -215,6 +215,67 @@ SPECS = [
                           "description": "e.g. {'1': {'holding': {'0': 100, '1': 250}, 'coils': {'0': 1}}}"},
                 "fault": {"type": "object",
                           "description": "e.g. {'delay_ms': 0, 'drop_next': 0, 'bad_crc_next': 0, 'exception_code': 0, 'exception_next': 0}"}}),
+    dict(name="can_status", method="GET", path="/api/can/status",
+         desc="Isolated bench CAN 2.0A/B interface status: presence, backend (socketcan gs_usb or "
+              "direct slcan), up/down, bus_state, bitrate, error flags, counters, active periodic "
+              "TX jobs and virtual ECU responder rules."),
+    dict(name="can_config", method="POST", path="/api/can/config",
+         desc="Bring bench CAN 2.0A/B UP or DOWN and set bitrate (10k..1M, default 500000), "
+              "listen_only (passive sniff without ACK), or loopback (SocketCAN gs_usb only). "
+              "Physical 120 ohm termination switch is manual on the adapter.",
+         props={"state": dict(**S_STR, enum=["up", "down"]),
+                "bitrate": dict(**S_INT, enum=[10000, 20000, 50000, 100000, 125000, 250000, 500000, 800000, 1000000]),
+                "listen_only": {"type": "boolean"},
+                "loopback": {"type": "boolean"},
+                "restart_ms": dict(**S_INT, default=100)}),
+    dict(name="can_send", method="POST", path="/api/can/send",
+         desc="Send one CAN 2.0A/B frame (id + hex data up to 8 bytes, extended/rtr flags) or a "
+              "list of frames with optional delay_ms between them.",
+         props={"id": dict(**S_STR, description="hex or int arbitration ID, e.g. '0x123'"),
+                "data": dict(**S_STR, description="hex payload up to 8 bytes, e.g. '11 22 33 44'"),
+                "extended": {"type": "boolean", "default": False},
+                "rtr": {"type": "boolean", "default": False},
+                "frames": {"type": "array", "items": {"type": "object"},
+                           "description": "optional batch of {id, data, extended, rtr, delay_ms}"}}),
+    dict(name="can_periodic", method="POST", path="/api/can/periodic",
+         desc="Start, stop, or clear cyclic CAN TX jobs running directly on the bench Pi (e.g. "
+              "ECU heartbeat, BMS frames, vehicle speed/RPM every 20..1000 ms).",
+         props={"action": dict(**S_STR, enum=["set", "stop", "clear"], default="set"),
+                "name": dict(**S_STR, description="job name, e.g. 'ecu_hb'"),
+                "id": dict(**S_STR, description="arbitration ID, e.g. '0x100'"),
+                "data": dict(**S_STR, description="hex payload up to 8 bytes"),
+                "extended": {"type": "boolean", "default": False},
+                "period_ms": dict(**S_NUM, minimum=10, maximum=60000, default=100),
+                "count": dict(**S_INT, minimum=0, default=0, description="0 = infinite")}),
+    dict(name="can_request", method="POST", path="/api/can/request",
+         desc="Send one CAN frame and wait for the first matching reply frame (OBD-II PID, UDS, "
+              "CANopen SDO). Returns tx frame, reply frame, and latency_ms.",
+         props={"id": dict(**S_STR, description="request ID, e.g. '0x7DF'"),
+                "data": dict(**S_STR, description="hex payload, e.g. '02 01 0C 00 00 00 00 00'"),
+                "extended": {"type": "boolean", "default": False},
+                "reply_id": dict(**S_STR, description="expected reply ID, e.g. '0x7E8'"),
+                "reply_mask": dict(**S_STR, description="optional ID bitmask"),
+                "reply_prefix": dict(**S_STR, description="optional reply data prefix hex, e.g. '04 41 0C'"),
+                "timeout_ms": dict(**S_NUM, default=1000, minimum=10, maximum=15000)},
+         required=["id"], timeout=20),
+    dict(name="can_responder", method="POST", path="/api/can/responder",
+         desc="Manage deterministic Virtual ECU / OBD-II auto-reply rules on the bench Pi with "
+              "optional fault injection (delay_ms, drop_next). Replies in <2 ms when the DUT "
+              "transmits a matching CAN frame.",
+         props={"action": dict(**S_STR, enum=["set", "delete", "clear", "enable", "disable"], default="set"),
+                "name": dict(**S_STR, description="rule name for delete/enable/disable"),
+                "rule": {"type": "object",
+                         "description": "{name, match_id, match_mask?, match_data_prefix?, reply_id, reply_data, delay_ms?, drop_next?}"},
+                "rules": {"type": "array", "items": {"type": "object"}}}),
+    dict(name="can_capture", method="POST", path="/api/can/capture",
+         desc="Capture CAN frames for duration_ms (optionally filtered by filter_id/filter_mask "
+              "and/or waiting for trigger_id first). Returns Pi-clock t_epoch_ms timestamps.",
+         props={"duration_ms": dict(**S_NUM, default=1000, minimum=10, maximum=30000),
+                "max_frames": dict(**S_INT, default=500, minimum=1, maximum=5000),
+                "filter_id": dict(**S_STR), "filter_mask": dict(**S_STR),
+                "trigger_id": dict(**S_STR),
+                "timeout_ms": dict(**S_NUM, default=5000, minimum=10, maximum=30000)},
+         timeout=45),
 ]
 SPEC_BY_NAME = {s["name"]: s for s in SPECS}
 

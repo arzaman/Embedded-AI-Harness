@@ -26,7 +26,7 @@
     },
     {
       "id": "bus",
-      "title": "RS485 / Bus",
+      "title": "Fieldbus (RS485 / CAN)",
       "script": ":8081/panel/bus.js"
     }
   ]

@@ -40,6 +40,14 @@ portal dashboard (:8080) can host our panels.
   POST /api/modbus/request {"unit": 1, "fc": 3, "address": 0, "count": 2} (FC1-6, 15, 16)
   POST /api/modbus/slave  {"enabled": true, "units": {"1": {"holding": {"0": 123}}}, "fault": {...}}
   GET  /api/rs485/stream  SSE live RS485 / Modbus RTU bus sniffer
+  GET  /api/can/status    isolated CAN 2.0A/B status (SocketCAN gs_usb or direct SLCAN)
+  POST /api/can/config    {"state": "up"|"down", "bitrate": 500000, "listen_only": false, "loopback": false}
+  POST /api/can/send      {"id": "0x123", "data": "11 22 33 44", "extended": false} (or "frames": [...])
+  POST /api/can/periodic  {"action": "set"|"stop"|"clear", "name": "hb", "id": "0x100", "data": "01", "period_ms": 100}
+  POST /api/can/request   {"id": "0x7DF", "data": "02 01 0C", "reply_id": "0x7E8", "timeout_ms": 1000}
+  POST /api/can/responder {"action": "set"|"delete"|"clear"|"enable"|"disable", "rule": {...}}
+  POST /api/can/capture   {"duration_ms": 1000, "filter_id": "0x7E8", "trigger_id": "0x7DF"}
+  GET  /api/can/stream    SSE live CAN bus monitor
   GET  /api/dac/status    bench DAC range, outputs, calibration
   POST /api/dac/set       {"channel": 0, "volts": 2.5}  or {"volts": [1.0, 2.0]}
   POST /api/dac/off       both outputs 0 V
@@ -89,8 +97,9 @@ from logic import LogicAnalyzer, LogicError  # noqa: E402
 from dut import DutProber  # noqa: E402
 from serial_hub import SerialHub  # noqa: E402
 from rs485_bus import RS485Bus, RS485Error  # noqa: E402
+from can_bus import CANBus, CANError  # noqa: E402
 
-VERSION = "0.8.0"
+VERSION = "0.9.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PANELS = {"/panel/meter.js": "panel_meter.js", "/panel/logic.js": "panel_logic.js",
           "/panel/dut.js": "panel_dut.js", "/panel/dac.js": "panel_dac.js",
@@ -104,7 +113,8 @@ DEFAULTS = {"port": 8081, "i2c_bus": 1, "logic_labels": {},
             "dac_address": 0x59, "dac_max_v": None, "dac_cal": {},
             "io_address": 0x25, "io_modes": {},
             "rs485_device": None, "rs485_baud": 9600, "rs485_parity": "N",
-            "rs485_stopbits": 1, "rs485_inter_frame_ms": 20.0}
+            "rs485_stopbits": 1, "rs485_inter_frame_ms": 20.0,
+            "can_iface": "can0", "can_slcan_device": None, "can_bitrate": 500_000}
 METER_ADDR = {"u087": 0x49, "ads1110": 0x48}
 METER_ERRORS = (ADS1110Error, ADS1115Error, OSError)
 
@@ -132,6 +142,11 @@ RS485 = RS485Bus(
     parity=CFG.get("rs485_parity", "N"),
     stopbits=CFG.get("rs485_stopbits", 1),
     inter_frame_ms=CFG.get("rs485_inter_frame_ms", 20.0),
+)
+CAN = CANBus(
+    iface=CFG.get("can_iface", "can0"),
+    slcan_device=CFG.get("can_slcan_device"),
+    bitrate=CFG.get("can_bitrate", 500_000),
 )
 
 
@@ -253,7 +268,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                         "io": {"present": IO is not None, "error": IO_ERROR},
                                         "logic": {"present": LOGIC.usb_device() is not None},
                                         "rs485": {"present": RS485.status()["present"],
-                                                  "device": RS485.status()["device"]}}})
+                                                  "device": RS485.status()["device"]},
+                                        "can": {"present": CAN.status()["present"],
+                                                "backend": CAN.status()["backend"],
+                                                "device": CAN.status()["device"]}}})
         elif self.path == "/api/logic/status":
             self._send({"ok": True, **LOGIC.status()})
         elif self.path == "/api/dut/status":
@@ -264,6 +282,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send({"ok": True, **RS485.status()})
         elif url.path == "/api/rs485/stream":
             self._rs485_stream(parse_qs(url.query))
+        elif url.path == "/api/can/status":
+            self._send({"ok": True, **CAN.status()})
+        elif url.path == "/api/can/stream":
+            self._can_stream(parse_qs(url.query))
         elif url.path in ("/api/logic/result", "/api/logic/state"):
             self._logic_get(url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
         elif self.path == "/api/logic/last":
@@ -284,7 +306,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/api/meter/read", "/api/meter/config", "/api/logic/capture",
-                             "/api/logic/arm", "/api/dut/probe", *BENCH_POST, *RS485_POST):
+                             "/api/logic/arm", "/api/dut/probe", *BENCH_POST, *RS485_POST, *CAN_POST):
             self._send({"ok": False, "error": "not found"}, 404)
             return
         try:
@@ -300,6 +322,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path in RS485_POST:
             self._rs485_post(self.path, body)
+            return
+        if self.path in CAN_POST:
+            self._can_post(self.path, body)
             return
         if self.path in BENCH_POST:
             self._bench(self.path, body)
@@ -512,6 +537,108 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, TypeError) as e:
             self._send({"ok": False, "error": str(e)}, 400)
 
+    def _can_stream(self, qs: dict) -> None:
+        try:
+            backlog = max(0, min(500, int(qs.get("backlog", ["150"])[0])))
+        except ValueError:
+            backlog = 150
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def _client_gone() -> bool:
+            try:
+                rd, _, _ = select.select([self.connection], [], [], 0)
+                return bool(rd) and not self.connection.recv(1, socket.MSG_PEEK)
+            except OSError:
+                return True
+
+        gen = CAN.stream_sse(backlog=backlog, is_disconnected=_client_gone)
+        try:
+            for chunk in gen:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            gen.close()
+
+    def _can_post(self, path: str, body: dict) -> None:
+        try:
+            if path == "/api/can/config":
+                st = CAN.configure(
+                    state=body.get("state"),
+                    bitrate=body.get("bitrate"),
+                    listen_only=body.get("listen_only"),
+                    loopback=body.get("loopback"),
+                    restart_ms=body.get("restart_ms"),
+                )
+                self._send({"ok": True, **st})
+            elif path == "/api/can/send":
+                res = CAN.send(
+                    arb_id=body.get("id"),
+                    data=body.get("data", ""),
+                    extended=bool(body.get("extended", False)),
+                    rtr=bool(body.get("rtr", False)),
+                    frames=body.get("frames"),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/can/periodic":
+                st = CAN.set_periodic(
+                    action=body.get("action", "set"),
+                    name=body.get("name"),
+                    arb_id=body.get("id"),
+                    data=body.get("data", ""),
+                    extended=bool(body.get("extended", False)),
+                    rtr=bool(body.get("rtr", False)),
+                    period_ms=float(body.get("period_ms", 100)),
+                    count=int(body.get("count", 0)),
+                )
+                self._send({"ok": True, **st})
+            elif path == "/api/can/request":
+                res = CAN.request(
+                    arb_id=body.get("id"),
+                    data=body.get("data", ""),
+                    extended=bool(body.get("extended", False)),
+                    rtr=bool(body.get("rtr", False)),
+                    reply_id=body.get("reply_id"),
+                    reply_mask=body.get("reply_mask"),
+                    reply_prefix=body.get("reply_prefix", ""),
+                    timeout_ms=float(body.get("timeout_ms", 1000)),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/can/responder":
+                st = CAN.set_responder(
+                    action=body.get("action", "set"),
+                    rules=body.get("rules"),
+                    rule=body.get("rule"),
+                    name=body.get("name"),
+                )
+                self._send({"ok": True, **st})
+            elif path == "/api/can/capture":
+                res = CAN.capture(
+                    duration_ms=float(body.get("duration_ms", 1000)),
+                    max_frames=int(body.get("max_frames", 500)),
+                    filter_id=body.get("filter_id"),
+                    filter_mask=body.get("filter_mask"),
+                    trigger_id=body.get("trigger_id"),
+                    timeout_ms=float(body.get("timeout_ms", 5000)),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/can/clear":
+                CAN.clear_history()
+                self._send({"ok": True})
+        except CANError as e:
+            msg = str(e)
+            code = 504 if msg.startswith("timeout") else (503 if "no CAN adapter" in msg else 400)
+            self._send({"ok": False, "error": msg}, code)
+        except (ValueError, TypeError, KeyError) as e:
+            self._send({"ok": False, "error": str(e)}, 400)
+
     def _logic_capture(self, body: dict, arm: bool = False) -> None:
         args = {k: body[k] for k in ("samplerate", "duration_ms", "channels", "labels",
                                      "max_edges", "client", "trigger", "pre_ms", "timeout_ms",
@@ -547,6 +674,8 @@ BENCH_POST = ("/api/dac/set", "/api/dac/off",
               "/api/io/mode", "/api/io/write", "/api/io/pwm")
 RS485_POST = ("/api/rs485/config", "/api/rs485/txrx",
               "/api/modbus/request", "/api/modbus/slave", "/api/rs485/clear")
+CAN_POST = ("/api/can/config", "/api/can/send", "/api/can/periodic",
+            "/api/can/request", "/api/can/responder", "/api/can/capture", "/api/can/clear")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
