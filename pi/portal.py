@@ -466,10 +466,11 @@ def _port_is_serial_usable(hub_dev_path: str, port_num: int) -> bool:
         driver_link = os.path.join(iface, "driver")
         if os.path.islink(driver_link):
             drivers.add(os.path.basename(os.readlink(driver_link)))
-    # Keep ports where a serial-capable driver is bound
+    # Keep ports where a serial-capable driver is bound, or an embedded
+    # bench-instrument hub so the dashboard can show a card for that port.
     serial_drivers = {"cdc_acm", "ftdi_sio", "cp210x", "ch341", "usbserial",
                       "pl2303", "ch343"}
-    return bool(drivers & serial_drivers) or not drivers
+    return bool(drivers & serial_drivers) or not drivers or _is_instrument_hub(child_path)
 
 
 # Per-model USB ports that hubs advertise but the board never wires to a
@@ -491,6 +492,36 @@ def _phantom_ports_for_pi() -> set[str]:
         if model.startswith(prefix):
             return phantoms
     return set()
+
+
+_INSTRUMENT_HUB_CHILDREN = {
+    ("1a86", "55d5"),  # multi-interface bench bus adapter quad UART
+    ("16d0", "1261"),  # multi-interface bench bus adapter SLCAN
+    ("1209", "2323"),  # multi-interface bench bus adapter gs_usb CAN
+}
+
+
+def _is_instrument_hub(dev_path: str) -> bool:
+    """True when a USB hub is embedded inside a multi-interface bench instrument."""
+    import glob as _glob
+    name = os.path.basename(dev_path)
+    prefix = f"{name}."
+    for child in _glob.glob(os.path.join("/sys/bus/usb/devices", f"{name}.*")):
+        cname = os.path.basename(child)
+        suffix = cname[len(prefix):]
+        # Direct children only: skip grandchildren (extra '.') and interfaces (':')
+        if "." in suffix or ":" in suffix:
+            continue
+        try:
+            with open(os.path.join(child, "idVendor")) as f:
+                vid = f.read().strip().lower()
+            with open(os.path.join(child, "idProduct")) as f:
+                pid = f.read().strip().lower()
+        except OSError:
+            continue
+        if (vid, pid) in _INSTRUMENT_HUB_CHILDREN:
+            return True
+    return False
 
 
 def _detect_usb_hub_ports() -> list[str]:
@@ -519,7 +550,7 @@ def _detect_usb_hub_ports() -> list[str]:
                 nports = int(f.read().strip())
         except (OSError, ValueError):
             continue
-        if nports <= 0:
+        if nports <= 0 or _is_instrument_hub(dev_path):
             continue
         # Derive the bus:port prefix from the hub's own devpath, e.g. "1-1" -> "0:1"
         bus_dash_port = name
@@ -1050,6 +1081,10 @@ def scan_existing_devices():
             if "=" in line:
                 k, v = line.split("=", 1)
                 props[k] = v
+
+        if props.get("RFC2217_IGNORE") == "1":
+            print(f"[portal] boot scan: ignoring {devnode} (RFC2217_IGNORE=1)", flush=True)
+            continue
 
         id_path = props.get("ID_PATH", "")
         devpath = props.get("DEVPATH", "")
