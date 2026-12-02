@@ -34,6 +34,12 @@ portal dashboard (:8080) can host our panels.
   GET  /api/serial/stream?slots=SLOT1,SLOT2&backlog=200
                           multiplexed SSE stream of raw bytes + slot state from the
                           portal's read-only monitor_port fan-out (never touches /dev/tty*)
+  GET  /api/rs485/status  isolated RS485 / Modbus RTU status, config, slave map, counters
+  POST /api/rs485/config  {"baud": 9600, "parity": "N"|"E"|"O", "stopbits": 1|2, "inter_frame_ms": 20}
+  POST /api/rs485/txrx    {"hex": "01 03 00 00 00 02 C4 0B", "timeout_ms": 500}
+  POST /api/modbus/request {"unit": 1, "fc": 3, "address": 0, "count": 2} (FC1-6, 15, 16)
+  POST /api/modbus/slave  {"enabled": true, "units": {"1": {"holding": {"0": 123}}}, "fault": {...}}
+  GET  /api/rs485/stream  SSE live RS485 / Modbus RTU bus sniffer
   GET  /api/dac/status    bench DAC range, outputs, calibration
   POST /api/dac/set       {"channel": 0, "volts": 2.5}  or {"volts": [1.0, 2.0]}
   POST /api/dac/off       both outputs 0 V
@@ -82,19 +88,23 @@ from meter_stream import MeterStream  # noqa: E402
 from logic import LogicAnalyzer, LogicError  # noqa: E402
 from dut import DutProber  # noqa: E402
 from serial_hub import SerialHub  # noqa: E402
+from rs485_bus import RS485Bus, RS485Error  # noqa: E402
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PANELS = {"/panel/meter.js": "panel_meter.js", "/panel/logic.js": "panel_logic.js",
           "/panel/dut.js": "panel_dut.js", "/panel/dac.js": "panel_dac.js",
-          "/panel/io.js": "panel_io.js", "/panel/serial.js": "panel_serial.js"}
+          "/panel/io.js": "panel_io.js", "/panel/serial.js": "panel_serial.js",
+          "/panel/bus.js": "panel_bus.js"}
 CONFIG_PATH = "/etc/rfc2217/instruments.json"
 DEFAULTS = {"port": 8081, "i2c_bus": 1, "logic_labels": {},
             "meter_backend": "u087", "meter_eeprom": 0x53,
             "meter_user_gain": 1.0, "meter_user_offset_v": 0.0, "meter_sps": 32,
             "meter_scale": NOMINAL_SCALE, "meter_offset_v": 0.0,
             "dac_address": 0x59, "dac_max_v": None, "dac_cal": {},
-            "io_address": 0x25, "io_modes": {}}
+            "io_address": 0x25, "io_modes": {},
+            "rs485_device": None, "rs485_baud": 9600, "rs485_parity": "N",
+            "rs485_stopbits": 1, "rs485_inter_frame_ms": 20.0}
 METER_ADDR = {"u087": 0x49, "ads1110": 0x48}
 METER_ERRORS = (ADS1110Error, ADS1115Error, OSError)
 
@@ -116,6 +126,13 @@ STREAM = None
 LOGIC = LogicAnalyzer(CFG["logic_labels"])
 DUT = DutProber()
 SERIAL = SerialHub(dut_prober=DUT)
+RS485 = RS485Bus(
+    device=CFG.get("rs485_device"),
+    baud=CFG.get("rs485_baud", 9600),
+    parity=CFG.get("rs485_parity", "N"),
+    stopbits=CFG.get("rs485_stopbits", 1),
+    inter_frame_ms=CFG.get("rs485_inter_frame_ms", 20.0),
+)
 
 
 def init_meter() -> None:
@@ -234,13 +251,19 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                   "error": METER_ERROR},
                                         "dac": {"present": DAC is not None, "error": DAC_ERROR},
                                         "io": {"present": IO is not None, "error": IO_ERROR},
-                                        "logic": {"present": LOGIC.usb_device() is not None}}})
+                                        "logic": {"present": LOGIC.usb_device() is not None},
+                                        "rs485": {"present": RS485.status()["present"],
+                                                  "device": RS485.status()["device"]}}})
         elif self.path == "/api/logic/status":
             self._send({"ok": True, **LOGIC.status()})
         elif self.path == "/api/dut/status":
             self._send({"ok": True, **DUT.status()})
         elif url.path == "/api/serial/stream":
             self._serial_stream(parse_qs(url.query))
+        elif url.path == "/api/rs485/status":
+            self._send({"ok": True, **RS485.status()})
+        elif url.path == "/api/rs485/stream":
+            self._rs485_stream(parse_qs(url.query))
         elif url.path in ("/api/logic/result", "/api/logic/state"):
             self._logic_get(url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
         elif self.path == "/api/logic/last":
@@ -261,7 +284,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/api/meter/read", "/api/meter/config", "/api/logic/capture",
-                             "/api/logic/arm", "/api/dut/probe", *BENCH_POST):
+                             "/api/logic/arm", "/api/dut/probe", *BENCH_POST, *RS485_POST):
             self._send({"ok": False, "error": "not found"}, 404)
             return
         try:
@@ -274,6 +297,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path == "/api/dut/probe":
             self._dut_probe(body)
+            return
+        if self.path in RS485_POST:
+            self._rs485_post(self.path, body)
             return
         if self.path in BENCH_POST:
             self._bench(self.path, body)
@@ -398,6 +424,94 @@ class Handler(http.server.BaseHTTPRequestHandler):
         finally:
             gen.close()
 
+    def _rs485_stream(self, qs: dict) -> None:
+        try:
+            backlog = max(0, min(500, int(qs.get("backlog", ["100"])[0])))
+        except ValueError:
+            backlog = 100
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+
+        def _client_gone() -> bool:
+            try:
+                rd, _, _ = select.select([self.connection], [], [], 0)
+                return bool(rd) and not self.connection.recv(1, socket.MSG_PEEK)
+            except OSError:
+                return True
+
+        gen = RS485.stream_sse(backlog=backlog, is_disconnected=_client_gone)
+        try:
+            for chunk in gen:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            gen.close()
+
+    def _rs485_post(self, path: str, body: dict) -> None:
+        try:
+            if path == "/api/rs485/config":
+                st = RS485.configure(
+                    baud=body.get("baud"),
+                    parity=body.get("parity"),
+                    stopbits=body.get("stopbits"),
+                    bytesize=body.get("bytesize"),
+                    inter_frame_ms=body.get("inter_frame_ms"),
+                )
+                self._send({"ok": True, **st})
+            elif path == "/api/rs485/txrx":
+                if "hex" in body:
+                    clean = str(body["hex"]).replace("0x", "").replace(" ", "").replace(",", "")
+                    raw = bytes.fromhex(clean)
+                elif "text" in body:
+                    raw = str(body["text"]).encode("utf-8")
+                else:
+                    raise RS485Error("need 'hex' or 'text'")
+                res = RS485.txrx(
+                    raw,
+                    timeout_ms=float(body.get("timeout_ms", 500)),
+                    silent_ms=body.get("silent_ms"),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/modbus/request":
+                vals = body.get("values")
+                if vals is None and "value" in body:
+                    vals = body["value"]
+                res = RS485.modbus_request(
+                    unit=body.get("unit", 1),
+                    fc=body.get("fc", 3),
+                    address=body.get("address", 0),
+                    count=body.get("count", 1),
+                    values=vals,
+                    timeout_ms=float(body.get("timeout_ms", 500)),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/modbus/slave":
+                st = RS485.configure_slave(
+                    enabled=body.get("enabled"),
+                    units=body.get("units"),
+                    merge=bool(body.get("merge", True)),
+                    fault=body.get("fault"),
+                )
+                self._send({"ok": True, **st})
+            elif path == "/api/rs485/clear":
+                RS485.clear_history()
+                self._send({"ok": True})
+        except RS485Error as e:
+            msg = str(e)
+            code = 409 if msg.startswith("busy") else (504 if msg.startswith("timeout") else 400)
+            if "not found" in msg:
+                code = 503
+            self._send({"ok": False, "error": msg}, code)
+        except (ValueError, TypeError) as e:
+            self._send({"ok": False, "error": str(e)}, 400)
+
     def _logic_capture(self, body: dict, arm: bool = False) -> None:
         args = {k: body[k] for k in ("samplerate", "duration_ms", "channels", "labels",
                                      "max_edges", "client", "trigger", "pre_ms", "timeout_ms",
@@ -431,6 +545,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 BENCH_POST = ("/api/dac/set", "/api/dac/off",
               "/api/io/mode", "/api/io/write", "/api/io/pwm")
+RS485_POST = ("/api/rs485/config", "/api/rs485/txrx",
+              "/api/modbus/request", "/api/modbus/slave", "/api/rs485/clear")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):

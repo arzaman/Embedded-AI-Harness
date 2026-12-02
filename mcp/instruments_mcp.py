@@ -167,6 +167,54 @@ SPECS = [
                 "expect": dict(**S_STR, description="reply prefix to wait for, e.g. 'OK dac'"),
                 "timeout": dict(**S_NUM, default=5)},
          required=["command"]),
+    dict(name="rs485_status", method="GET", path="/api/rs485/status",
+         desc="Isolated bench RS485 / Modbus RTU interface status: device presence, serial config "
+              "(baud/parity/stopbits/inter_frame_ms), active mode (idle/sniffer/slave), virtual "
+              "slave register map, fault injection state, and frame/CRC/timeout counters."),
+    dict(name="rs485_config", method="POST", path="/api/rs485/config",
+         desc="Configure bench RS485 serial parameters: baud (300..500000), parity (N|E|O), "
+              "stopbits (1|2), bytesize (7|8), and inter_frame_ms pause between transactions "
+              "(default 20 ms). Physical termination/bias switches are manual on the adapter.",
+         props={"baud": dict(**S_INT, minimum=300, maximum=500000),
+                "parity": dict(**S_STR, enum=["N", "E", "O"]),
+                "stopbits": dict(**S_INT, enum=[1, 2]),
+                "bytesize": dict(**S_INT, enum=[7, 8]),
+                "inter_frame_ms": dict(**S_NUM, minimum=0, maximum=5000)}),
+    dict(name="rs485_txrx", method="POST", path="/api/rs485/txrx",
+         desc="Send raw hex bytes (or UTF-8 text) on the isolated RS485 bus and read back the "
+              "framed reply (auto-direction hardware transceiver). Returns tx_hex, rx_hex, "
+              "latency_ms, timed_out, and best-effort Modbus RTU decode.",
+         props={"hex": dict(**S_STR, description="hex bytes, e.g. '01 03 00 00 00 02 C4 0B'"),
+                "text": dict(**S_STR, description="UTF-8 text alternative to hex"),
+                "timeout_ms": dict(**S_NUM, default=500, minimum=0, maximum=15000),
+                "silent_ms": dict(**S_NUM, description="inter-frame silence gap in ms (auto if omitted)")},
+         timeout=20),
+    dict(name="modbus_request", method="POST", path="/api/modbus/request",
+         desc="Modbus RTU Master request over isolated RS485 (when the DUT is a Modbus slave). "
+              "Supports FC 1/2 (read coils/discrete), 3/4 (read holding/input regs), 5/6 (write "
+              "single coil/reg), 15/16 (write multiple coils/regs). Handles CRC-16, exception "
+              "decoding, and latency measurement.",
+         props={"unit": dict(**S_INT, minimum=0, maximum=247, default=1),
+                "fc": dict(**S_INT, enum=[1, 2, 3, 4, 5, 6, 15, 16], default=3),
+                "address": dict(**S_INT, minimum=0, maximum=65535, default=0),
+                "count": dict(**S_INT, minimum=1, maximum=2000, default=1),
+                "value": dict(**S_INT, description="single value for FC5 (0|1) or FC6 (0..65535)"),
+                "values": {"type": "array", "items": S_INT,
+                           "description": "list of values for FC15 (0|1) or FC16 (0..65535)"},
+                "timeout_ms": dict(**S_NUM, default=500, minimum=10, maximum=15000)},
+         required=["unit", "fc", "address"], timeout=20),
+    dict(name="modbus_slave", method="POST", path="/api/modbus/slave",
+         desc="Configure or toggle the virtual Modbus RTU Slave simulator on the bench RS485 port "
+              "(when the DUT is a Modbus master). Define per-unit register banks (holding, input, "
+              "coils, discrete) and optional fault injection (delay_ms, drop_next, bad_crc_next, "
+              "exception_code, exception_next) to test DUT retries and error handling.",
+         props={"enabled": {"type": "boolean"},
+                "merge": {"type": "boolean", "default": True,
+                          "description": "true merges into existing unit maps; false replaces"},
+                "units": {"type": "object",
+                          "description": "e.g. {'1': {'holding': {'0': 100, '1': 250}, 'coils': {'0': 1}}}"},
+                "fault": {"type": "object",
+                          "description": "e.g. {'delay_ms': 0, 'drop_next': 0, 'bad_crc_next': 0, 'exception_code': 0, 'exception_next': 0}"}}),
 ]
 SPEC_BY_NAME = {s["name"]: s for s in SPECS}
 

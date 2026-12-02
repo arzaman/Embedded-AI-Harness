@@ -23,6 +23,11 @@
       "id": "serial",
       "title": "Serial Monitor",
       "script": ":8081/panel/serial.js"
+    },
+    {
+      "id": "bus",
+      "title": "RS485 / Bus",
+      "script": ":8081/panel/bus.js"
     }
   ]
 }
