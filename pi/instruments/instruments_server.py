@@ -98,8 +98,9 @@ from dut import DutProber  # noqa: E402
 from serial_hub import SerialHub  # noqa: E402
 from rs485_bus import RS485Bus, RS485Error  # noqa: E402
 from can_bus import CANBus, CANError  # noqa: E402
+from aux_serial import AuxSerialHub, AuxSerialError  # noqa: E402
 
-VERSION = "0.9.0"
+VERSION = "0.10.0"
 HERE = os.path.dirname(os.path.abspath(__file__))
 PANELS = {"/panel/meter.js": "panel_meter.js", "/panel/logic.js": "panel_logic.js",
           "/panel/dut.js": "panel_dut.js", "/panel/dac.js": "panel_dac.js",
@@ -148,6 +149,7 @@ CAN = CANBus(
     slcan_device=CFG.get("can_slcan_device"),
     bitrate=CFG.get("can_bitrate", 500_000),
 )
+AUX_SERIAL = AuxSerialHub()
 
 
 def init_meter() -> None:
@@ -271,7 +273,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                   "device": RS485.status()["device"]},
                                         "can": {"present": CAN.status()["present"],
                                                 "backend": CAN.status()["backend"],
-                                                "device": CAN.status()["device"]}}})
+                                                "device": CAN.status()["device"]},
+                                        "auxserial": AUX_SERIAL.info_summary()}})
         elif self.path == "/api/logic/status":
             self._send({"ok": True, **LOGIC.status()})
         elif self.path == "/api/dut/status":
@@ -286,6 +289,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self._send({"ok": True, **CAN.status()})
         elif url.path == "/api/can/stream":
             self._can_stream(parse_qs(url.query))
+        elif url.path == "/api/auxserial/status":
+            qs = parse_qs(url.query)
+            port = (qs.get("port") or [None])[0]
+            try:
+                self._send({"ok": True, **AUX_SERIAL.status(port)})
+            except AuxSerialError as e:
+                self._send({"ok": False, "error": str(e)}, 400)
+        elif url.path == "/api/auxserial/stream":
+            self._auxserial_stream(parse_qs(url.query))
         elif url.path in ("/api/logic/result", "/api/logic/state"):
             self._logic_get(url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
         elif self.path == "/api/logic/last":
@@ -306,7 +318,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         if self.path not in ("/api/meter/read", "/api/meter/config", "/api/logic/capture",
-                             "/api/logic/arm", "/api/dut/probe", *BENCH_POST, *RS485_POST, *CAN_POST):
+                             "/api/logic/arm", "/api/dut/probe", *BENCH_POST, *RS485_POST,
+                             *CAN_POST, *AUX_POST):
             self._send({"ok": False, "error": "not found"}, 404)
             return
         try:
@@ -325,6 +338,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if self.path in CAN_POST:
             self._can_post(self.path, body)
+            return
+        if self.path in AUX_POST:
+            self._auxserial_post(self.path, body)
             return
         if self.path in BENCH_POST:
             self._bench(self.path, body)
@@ -639,6 +655,69 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except (ValueError, TypeError, KeyError) as e:
             self._send({"ok": False, "error": str(e)}, 400)
 
+    def _auxserial_stream(self, qs: dict) -> None:
+        raw = ",".join(qs.get("ports", []))
+        ports = [p.strip() for p in raw.split(",") if p.strip()]
+        try:
+            backlog = max(0, min(500, int(qs.get("backlog", ["200"])[0])))
+        except ValueError:
+            backlog = 200
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+        try:
+            for chunk in AUX_SERIAL.stream_sse(ports or None, backlog=backlog):
+                self.wfile.write(chunk.encode("utf-8"))
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError, AuxSerialError):
+            pass
+
+    def _auxserial_post(self, path: str, body: dict) -> None:
+        try:
+            if path == "/api/auxserial/config":
+                st = AUX_SERIAL.configure(
+                    port=body.get("port"),
+                    open_port=body.get("open"),
+                    baud=body.get("baud"),
+                    parity=body.get("parity"),
+                    stopbits=body.get("stopbits"),
+                    rtscts=body.get("rtscts"),
+                    dtr=body.get("dtr"),
+                    rts=body.get("rts"),
+                )
+                self._send({"ok": True, **st})
+            elif path == "/api/auxserial/write":
+                res = AUX_SERIAL.write(
+                    port=body.get("port"),
+                    text=body.get("text"),
+                    hex_str=body.get("hex"),
+                    newline=bool(body.get("newline", False)),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/auxserial/txrx":
+                res = AUX_SERIAL.txrx(
+                    port=body.get("port"),
+                    text=body.get("text"),
+                    hex_str=body.get("hex"),
+                    newline=bool(body.get("newline", False)),
+                    expect=body.get("expect"),
+                    regex=bool(body.get("regex", False)),
+                    timeout_ms=int(body.get("timeout_ms", 1000)),
+                    idle_ms=int(body.get("idle_ms", 50)),
+                )
+                self._send({"ok": True, **res})
+            elif path == "/api/auxserial/clear":
+                AUX_SERIAL.clear(body.get("port"))
+                self._send({"ok": True})
+        except AuxSerialError as e:
+            msg = str(e)
+            code = 503 if "not present" in msg else 400
+            self._send({"ok": False, "error": msg}, code)
+        except (ValueError, TypeError, KeyError) as e:
+            self._send({"ok": False, "error": str(e)}, 400)
+
     def _logic_capture(self, body: dict, arm: bool = False) -> None:
         args = {k: body[k] for k in ("samplerate", "duration_ms", "channels", "labels",
                                      "max_edges", "client", "trigger", "pre_ms", "timeout_ms",
@@ -676,6 +755,8 @@ RS485_POST = ("/api/rs485/config", "/api/rs485/txrx",
               "/api/modbus/request", "/api/modbus/slave", "/api/rs485/clear")
 CAN_POST = ("/api/can/config", "/api/can/send", "/api/can/periodic",
             "/api/can/request", "/api/can/responder", "/api/can/capture", "/api/can/clear")
+AUX_POST = ("/api/auxserial/config", "/api/auxserial/write",
+            "/api/auxserial/txrx", "/api/auxserial/clear")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):

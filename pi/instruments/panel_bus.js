@@ -763,11 +763,31 @@ function decorateSlots(slots) {
             url.textContent = '▸ Open the Fieldbus (RS485 / CAN) card';
             url.onclick = () => {
                 if (mount.style.display === 'none') {
-                    const chip = [...document.querySelectorAll('.dash-chip')].find(c => c.textContent.trim().includes('RS485') || c.textContent.trim().includes('Bus'));
+                    const chip = [...document.querySelectorAll('.dash-chip')].find(c => /Fieldbus|RS485|Bus/i.test(c.textContent));
                     if (chip) chip.click();
                 }
                 mount.scrollIntoView({behavior: 'smooth', block: 'start'});
             };
+            let auxRow = card.querySelector('.bus-aux-links');
+            if (auxRow) auxRow.remove();
+            auxRow = document.createElement('div');
+            auxRow.className = 'bus-aux-links';
+            auxRow.style.cssText = 'display:flex;gap:6px;margin-top:6px;flex-wrap:wrap;';
+            ['UARTA', 'UARTB', 'RS232'].forEach(pn => {
+                const b = document.createElement('button');
+                b.type = 'button';
+                b.className = 'bus-btn';
+                b.style.cssText = 'flex:1;padding:4px 6px;font-size:0.78em;';
+                b.textContent = '▸ ' + pn;
+                b.title = 'Open Serial Monitor on AUX:' + pn;
+                b.onclick = () => {
+                    if (typeof window.openSerialMonitorSlot === 'function') {
+                        window.openSerialMonitorSlot('AUX:' + pn);
+                    }
+                };
+                auxRow.appendChild(b);
+            });
+            url.after(auxRow);
         }
     });
 }

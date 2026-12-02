@@ -276,6 +276,41 @@ SPECS = [
                 "trigger_id": dict(**S_STR),
                 "timeout_ms": dict(**S_NUM, default=5000, minimum=10, maximum=30000)},
          timeout=45),
+    dict(name="aux_serial_status", method="GET", path="/api/auxserial/status",
+         desc="Status of isolated auxiliary serial ports (UARTA, UARTB, RS232): presence, "
+              "open state, baud/parity/stopbits, flow control, DTR/RTS and byte counters.",
+         props={"port": dict(**S_STR, enum=["UARTA", "UARTB", "RS232"],
+                             description="optional single port; omit for all ports")}),
+    dict(name="aux_serial_config", method="POST", path="/api/auxserial/config",
+         desc="Open/close or reconfigure an isolated auxiliary serial port (UARTA, UARTB, RS232). "
+              "UARTA/UARTB support hardware RTS/CTS and manual DTR/RTS; RS232 is TX/RX only.",
+         props={"port": dict(**S_STR, enum=["UARTA", "UARTB", "RS232"]),
+                "open": {"type": "boolean", "description": "true to open, false to close"},
+                "baud": dict(**S_INT, minimum=300, maximum=6000000),
+                "parity": dict(**S_STR, enum=["N", "E", "O"]),
+                "stopbits": dict(**S_INT, enum=[1, 2]),
+                "rtscts": {"type": "boolean"},
+                "dtr": {"type": "boolean"},
+                "rts": {"type": "boolean"}},
+         required=["port"]),
+    dict(name="aux_serial_write", method="POST", path="/api/auxserial/write",
+         desc="Send raw text or hex bytes on an isolated auxiliary serial port (UARTA, UARTB, RS232). "
+              "Auto-opens the port if closed.",
+         props={"port": dict(**S_STR, enum=["UARTA", "UARTB", "RS232"]),
+                "text": dict(**S_STR), "hex": dict(**S_STR),
+                "newline": {"type": "boolean", "default": False}},
+         required=["port"]),
+    dict(name="aux_serial_txrx", method="POST", path="/api/auxserial/txrx",
+         desc="Send text/hex on an isolated auxiliary serial port and collect the reply until "
+              "'expect' matches (substring or regex) or the line stays quiet for idle_ms.",
+         props={"port": dict(**S_STR, enum=["UARTA", "UARTB", "RS232"]),
+                "text": dict(**S_STR), "hex": dict(**S_STR),
+                "newline": {"type": "boolean", "default": False},
+                "expect": dict(**S_STR, description="substring or regex to wait for"),
+                "regex": {"type": "boolean", "default": False},
+                "timeout_ms": dict(**S_INT, default=1000, minimum=50, maximum=30000),
+                "idle_ms": dict(**S_INT, default=50, minimum=10, maximum=5000)},
+         required=["port"], timeout=35),
 ]
 SPEC_BY_NAME = {s["name"]: s for s in SPECS}
 
